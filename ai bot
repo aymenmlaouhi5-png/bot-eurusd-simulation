@@ -1,0 +1,169 @@
+import yfinance as yf
+import pandas as pd
+import numpy as np
+import json
+import os
+from datetime import datetime, timezone
+
+STATE_FILE = "etat_bot.json"
+
+def charger_etat():
+    if os.path.exists(STATE_FILE):
+        with open(STATE_FILE, "r") as f:
+            return json.load(f)
+    return {"derniere_bougie": None, "position": None, "historique": []}
+
+def sauvegarder_etat(etat):
+    with open(STATE_FILE, "w") as f:
+        json.dump(etat, f, indent=4)
+
+def verifier_bot():
+    etat = charger_etat()
+
+    print("Téléchargement EUR/USD...")
+
+    df = yf.download(
+        "EURUSD=X",
+        period="1y",
+        interval="1h",
+        auto_adjust=True,
+        progress=False
+    )
+
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+
+    df = df.dropna(subset=["Open", "High", "Low", "Close"])
+
+    if len(df) < 250:
+        print("Pas assez de données.")
+        return
+
+    close = df["Close"]
+    high = df["High"]
+    low = df["Low"]
+
+    precedent = close.shift(1)
+
+    tr = pd.concat([
+        high - low,
+        (high - precedent).abs(),
+        (low - precedent).abs()
+    ], axis=1).max(axis=1)
+
+    atr = tr.ewm(alpha=1/14, adjust=False).mean()
+
+    df["EMA200"] = close.ewm(span=200, adjust=False).mean()
+
+    plus_dm = high.diff()
+    moins_dm = -low.diff()
+
+    dm_plus = plus_dm.where(
+        (plus_dm > moins_dm) & (plus_dm > 0), 0
+    )
+    dm_moins = moins_dm.where(
+        (moins_dm > plus_dm) & (moins_dm > 0), 0
+    )
+
+    plus_di = 100 * dm_plus.ewm(alpha=1/14, adjust=False).mean() / atr
+    moins_di = 100 * dm_moins.ewm(alpha=1/14, adjust=False).mean() / atr
+
+    denom = (plus_di + moins_di).replace(0, np.nan)
+    dx = 100 * (plus_di - moins_di).abs() / denom
+
+    df["ADX14"] = dx.ewm(alpha=1/14, adjust=False).mean()
+    df["Pente_EMA200"] = (
+        df["EMA200"] / df["EMA200"].shift(24) - 1
+    ) * 100
+
+    # Dernière bougie terminée
+    bougie = df.iloc[-2]
+    date = str(df.index[-2])
+
+    if date == etat["derniere_bougie"]:
+        print("Bougie déjà traitée.")
+        return
+
+    etat["derniere_bougie"] = date
+
+    prix = float(bougie["Close"])
+    atr_val = float(atr.iloc[-2])
+    haut = float(bougie["High"])
+    bas = float(bougie["Low"])
+
+    print("Bougie :", date)
+    print("Prix :", round(prix, 5))
+
+    position = etat["position"]
+
+    # Suivi d'une position déjà ouverte
+    if position is not None:
+        sl = position["stop_loss"]
+        tp = position["take_profit"]
+
+        if haut >= sl and bas <= tp:
+            resultat = "AMBIGU : clôture prudente au Stop Loss"
+            position["statut"] = "PERDANTE"
+            position["sortie"] = sl
+
+        elif haut >= sl:
+            resultat = "STOP LOSS atteint"
+            position["statut"] = "PERDANTE"
+            position["sortie"] = sl
+
+        elif bas <= tp:
+            resultat = "TAKE PROFIT atteint"
+            position["statut"] = "GAGNANTE"
+            position["sortie"] = tp
+
+        else:
+            print("Position fictive toujours ouverte.")
+            sauvegarder_etat(etat)
+            return
+
+        print(resultat)
+        etat["historique"].append(position)
+        etat["position"] = None
+        sauvegarder_etat(etat)
+        return
+
+    # Recherche d'un nouveau signal de vente
+    signal = (
+        prix < float(bougie["EMA200"])
+        and float(bougie["ADX14"]) < 20
+        and float(bougie["Pente_EMA200"]) < 0
+    )
+
+    if not signal:
+        print("Aucun signal. Le bot attend.")
+        sauvegarder_etat(etat)
+        return
+
+    # Création d'une position fictive
+    entree = prix
+    sl = entree + 1.5 * atr_val
+    tp = entree - 3 * atr_val
+
+    risque = 10000 * 0.0025
+    lots = risque / ((sl - entree) * 100000)
+
+    etat["position"] = {
+        "type": "VENTE",
+        "entree": entree,
+        "stop_loss": sl,
+        "take_profit": tp,
+        "lots": lots,
+        "statut": "EN COURS",
+        "date_entree": date
+    }
+
+    print("POSITION FICTIVE OUVERTE")
+    print("Entrée :", round(entree, 5))
+    print("Stop Loss :", round(sl, 5))
+    print("Take Profit :", round(tp, 5))
+    print("Lots :", round(lots, 3))
+
+    sauvegarder_etat(etat)
+
+if __name__ == "__main__":
+    verifier_bot()
