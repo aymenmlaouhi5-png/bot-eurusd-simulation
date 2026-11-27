@@ -1,0 +1,38 @@
+name: ai bot
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 * * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  simulation:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Recuperer le depot
+        uses: actions/checkout@v4
+
+      - name: Installer Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer les bibliotheques
+        run: pip install yfinance pandas numpy
+
+      - name: Lancer le bot
+        run: python bot_eurusd.py
+
+      - name: Sauvegarder l'etat
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add etat_bot.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Mise a jour simulation EURUSD"
+            git push
+          fi
